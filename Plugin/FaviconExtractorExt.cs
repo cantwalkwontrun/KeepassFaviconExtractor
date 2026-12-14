@@ -25,6 +25,7 @@ namespace FaviconExtractor
         private readonly object extractRunSync = new object();
         private ExtractionStatusForm activeExtractionStatusForm;
         private volatile bool isShuttingDown;
+        private CancellationTokenSource diagnosticsShutdown;
 
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         private static extern bool DestroyIcon(IntPtr handle);
@@ -37,6 +38,7 @@ namespace FaviconExtractor
             }
 
             isShuttingDown = false;
+            diagnosticsShutdown = new CancellationTokenSource();
             host = pluginHost;
             return true;
         }
@@ -75,6 +77,9 @@ namespace FaviconExtractor
         public override void Terminate()
         {
             isShuttingDown = true;
+            diagnosticsShutdown?.Cancel();
+            diagnosticsShutdown?.Dispose();
+            diagnosticsShutdown = null;
             RequestExtractionCancel();
 
             ExtractionStatusForm statusForm = null;
@@ -314,6 +319,7 @@ namespace FaviconExtractor
                     return;
                 }
 
+                var targets = selectedEntries.Select(entry => entry == null ? null : new AssignmentTarget(runDatabase, entry, ActiveDatabase)).ToArray();
                 if (selectedEntries.Length == 1)
                 {
                     PwEntry selectedEntry = selectedEntries[0];
@@ -349,7 +355,7 @@ namespace FaviconExtractor
                         url,
                         cancellationToken,
                         statusForm.AppendLineSafe,
-                        runDatabase,
+                        targets[0],
                         false,
                         false).ConfigureAwait(true);
 
@@ -437,7 +443,7 @@ namespace FaviconExtractor
                         entryUrl,
                         cancellationToken,
                         message => statusForm.AppendLineSafe("  -> " + message),
-                        runDatabase,
+                        targets[i],
                         true,
                         false).ConfigureAwait(true);
 
@@ -479,7 +485,7 @@ namespace FaviconExtractor
             }
             catch (OperationCanceledException)
             {
-                statusForm.AppendLineSafe("Canceled. Existing icon was left unchanged.");
+                statusForm.AppendLineSafe("Cancelled. Icons already assigned have been retained.");
                 statusForm.MarkCanceled();
             }
             catch (Exception ex)
@@ -647,6 +653,8 @@ namespace FaviconExtractor
                     return;
                 }
 
+                var targets = anyBuiltInEntriesToProcess.ToDictionary(entry => entry,
+                    entry => new AssignmentTarget(runDatabase, entry, ActiveDatabase, true));
                 bool replaceAnyKeePassBasedIcons;
                 using (BulkDownloadConfirmationDialog confirmationDialog = new BulkDownloadConfirmationDialog(keyIconEntriesToProcess, anyBuiltInEntriesToProcess))
                 {
@@ -715,7 +723,7 @@ namespace FaviconExtractor
                         entryUrl,
                         cancellationToken,
                         message => statusForm.AppendLineSafe("  -> " + message),
-                        runDatabase,
+                        targets[currentEntry],
                         true,
                         true).ConfigureAwait(true);
 
@@ -798,13 +806,14 @@ namespace FaviconExtractor
             string entryUrl,
             CancellationToken cancellationToken,
             Action<string> onStatus,
-            PwDatabase expectedDatabase = null,
+            AssignmentTarget target,
             bool suppressEntrySelectionRefresh = false,
             bool enforceStrictNetworkSafety = false)
         {
-            if (targetEntry == null)
+            cancellationToken.ThrowIfCancellationRequested();
+            if (target == null || !target.IsCurrent() || !ReferenceEquals(target.Entry, targetEntry))
             {
-                return AssignmentAttemptResult.Fail("The target entry is null.");
+                return AssignmentAttemptResult.Fail(AssignmentTarget.Changed);
             }
 
             if (string.IsNullOrWhiteSpace(entryUrl))
@@ -824,7 +833,7 @@ namespace FaviconExtractor
                     androidPackage,
                     cancellationToken,
                     onStatus,
-                    expectedDatabase,
+                    target,
                     suppressEntrySelectionRefresh).ConfigureAwait(true);
             }
 
@@ -886,7 +895,7 @@ namespace FaviconExtractor
                         assignmentCts.Token,
                         new StringBuilder(),
                         onStatus,
-                        expectedDatabase,
+                        target,
                         suppressEntrySelectionRefresh,
                         enforceStrictNetworkSafety).ConfigureAwait(true);
                 }
@@ -990,21 +999,24 @@ namespace FaviconExtractor
             }
 
             diagnosticsForm.PositionNearOwner(host.MainWindow as Form);
-            diagnosticsForm.Show(host.MainWindow);
-
+            var cancellation = CancellationTokenSource.CreateLinkedTokenSource(diagnosticsShutdown.Token);
+            FormClosedEventHandler closed = (s, args) => cancellation.Cancel();
+            diagnosticsForm.FormClosed += closed;
             try
             {
+                diagnosticsForm.Show(host.MainWindow);
                 await FallbackDiagnosticsService
-                    .RunAsync(CancellationToken.None, diagnosticsForm.AppendLineSafe)
+                    .RunAsync(cancellation.Token, diagnosticsForm.AppendLineSafe)
                     .ConfigureAwait(true);
 
+                cancellation.Token.ThrowIfCancellationRequested();
                 const string diagnosticAndroidPackage = "com.google.android.youtube";
                 diagnosticsForm.AppendLineSafe(string.Empty);
                 diagnosticsForm.AppendLineSafe("Testing Android app icon lookup for " + diagnosticAndroidPackage + "...");
                 try
                 {
                     AndroidAppIconProvider.LookupResult androidResult = await AndroidAppIconProvider
-                        .LookupAsync(diagnosticAndroidPackage, CancellationToken.None)
+                        .LookupAsync(diagnosticAndroidPackage, cancellation.Token)
                         .ConfigureAwait(true);
 
                     if (androidResult != null && androidResult.Success)
@@ -1019,6 +1031,7 @@ namespace FaviconExtractor
                                 : "No icon was returned."));
                     }
                 }
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { return; }
                 catch (Exception ex)
                 {
                     diagnosticsForm.AppendLineSafe("Android app icon lookup failed with exception: " + ex.Message);
@@ -1026,9 +1039,15 @@ namespace FaviconExtractor
 
                 diagnosticsForm.MarkCompleted();
             }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
             catch (Exception ex)
             {
                 diagnosticsForm.MarkFailed(ex.Message);
+            }
+            finally
+            {
+                diagnosticsForm.FormClosed -= closed;
+                cancellation.Dispose();
             }
         }
 
@@ -1079,17 +1098,11 @@ namespace FaviconExtractor
             CancellationToken cancellationToken,
             StringBuilder sb,
             Action<string> onStatus,
-            PwDatabase expectedDatabase = null,
+            AssignmentTarget target,
             bool suppressEntrySelectionRefresh = false,
             bool enforceStrictNetworkSafety = false)
         {
-            PwDatabase database = expectedDatabase ?? (host != null ? host.Database : null);
-            if (database == null || !database.IsOpen)
-            {
-                return AssignmentAttemptResult.Fail("No open KeePass database.");
-            }
-
-            ReportStatus(onStatus, "Candidates found: " + candidates.Count);
+            if (!target.IsCurrent()) return AssignmentAttemptResult.Fail(AssignmentTarget.Changed);
 
             int maxAttempts = Math.Max(1, FaviconDiscoveryPreferences.MaxAssignmentAttempts);
             int attemptedCount = 0;
@@ -1100,6 +1113,7 @@ namespace FaviconExtractor
                 return AssignmentAttemptResult.Fail("No ranked icon candidates to assign.");
             }
 
+            ReportStatus(onStatus, "Candidates found: " + candidates.Count);
             HashSet<string> attemptedUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             bool attemptedHtmlCandidate = false;
             Exception lastError = null;
@@ -1185,8 +1199,7 @@ namespace FaviconExtractor
                     Stopwatch normalizeAssignStopwatch = Stopwatch.StartNew();
                     ReportStatus(onStatus, "Candidate #" + (i + 1) + " normalizing/assigning...");
                     AssignmentExecutionResult assignedResult = await ExecuteNormalizeAndAssignAsync(
-                        database,
-                        selectedEntry,
+                        target,
                         sourceBytes,
                         candidate.TypeAttribute,
                         candidate.IconUri.AbsoluteUri,
@@ -1213,6 +1226,7 @@ namespace FaviconExtractor
                 }
                 catch (Exception ex)
                 {
+                    if (ex is TargetChangedException) return AssignmentAttemptResult.Fail(ex.Message);
                     lastError = ex;
                     highestFailedScoreBeforeAssignment = Math.Max(highestFailedScoreBeforeAssignment, candidate.Score);
                     ReportStatus(onStatus, "Candidate #" + (i + 1) + " failed: " + ex.GetType().Name + " - " + ex.Message);
@@ -1306,8 +1320,7 @@ namespace FaviconExtractor
                                 Stopwatch normalizeAssignStopwatch = Stopwatch.StartNew();
                                 ReportStatus(onStatus, "Rescue candidate #" + (i + 1) + " normalizing/assigning...");
                                 AssignmentExecutionResult assignedResult = await ExecuteNormalizeAndAssignAsync(
-                                    database,
-                                    selectedEntry,
+                                    target,
                                     sourceBytes,
                                     candidate.TypeAttribute,
                                     candidate.IconUri.AbsoluteUri,
@@ -1347,6 +1360,7 @@ namespace FaviconExtractor
                             }
                             catch (Exception ex)
                             {
+                                if (ex is TargetChangedException) return AssignmentAttemptResult.Fail(ex.Message);
                                 lastError = ex;
                                 ReportStatus(onStatus, "Rescue candidate #" + (i + 1) + " failed: " + ex.GetType().Name + " - " + ex.Message);
                             }
@@ -1431,8 +1445,7 @@ namespace FaviconExtractor
                             Stopwatch normalizeAssignStopwatch = Stopwatch.StartNew();
                             ReportStatus(onStatus, "Rescue candidate #" + (i + 1) + " normalizing/assigning...");
                             AssignmentExecutionResult assignedResult = await ExecuteNormalizeAndAssignAsync(
-                                database,
-                                selectedEntry,
+                                target,
                                 sourceBytes,
                                 candidate.TypeAttribute,
                                 candidate.IconUri.AbsoluteUri,
@@ -1440,7 +1453,7 @@ namespace FaviconExtractor
                             normalizeAssignStopwatch.Stop();
                             ReportStatus(onStatus, "Rescue candidate #" + (i + 1) + " normalize/assign completed (" + normalizeAssignStopwatch.ElapsedMilliseconds + "ms).");
 
-                            RefreshEntryListIcons(selectedEntry);
+                            if (!suppressEntrySelectionRefresh) RefreshEntryListIcons(selectedEntry);
 
                             sb.AppendLine("Assigned custom icon to entry.");
                             sb.AppendLine("Assigned from rescue candidate #" + (i + 1) + ": " + candidate.IconUri);
@@ -1460,6 +1473,7 @@ namespace FaviconExtractor
                         }
                         catch (Exception ex)
                         {
+                            if (ex is TargetChangedException) return AssignmentAttemptResult.Fail(ex.Message);
                             lastError = ex;
                             ReportStatus(onStatus, "Rescue candidate #" + (i + 1) + " failed: " + ex.GetType().Name + " - " + ex.Message);
                         }
@@ -1483,50 +1497,86 @@ namespace FaviconExtractor
             return AssignmentAttemptResult.Fail(lastError != null ? lastError.Message : "All candidate downloads failed.");
         }
 
-        private static async System.Threading.Tasks.Task<AssignmentExecutionResult> ExecuteNormalizeAndAssignAsync(
-            PwDatabase database,
-            PwEntry selectedEntry,
+        private sealed class TargetChangedException : InvalidOperationException
+        {
+            internal TargetChangedException() : base(AssignmentTarget.Changed) { }
+        }
+
+        // Capture before any download or confirmation dialog. Only the originating KeePass
+        // thread may read or write the database, including during a later rescue attempt.
+        internal sealed class AssignmentTarget
+        {
+            internal const string Changed = "Database or entry changed during extraction. Please try again.";
+            private readonly int ownerThread = Thread.CurrentThread.ManagedThreadId;
+            private readonly Func<PwDatabase> activeDatabase;
+            private readonly PwDatabase database;
+            private readonly PwGroup root, parent;
+            private readonly PwIcon builtIn;
+            private readonly KeePassLib.Security.ProtectedString url, androidApp, androidApp1;
+            private readonly bool bulk;
+            private PwUuid customIcon;
+            internal PwEntry Entry { get; }
+
+            internal AssignmentTarget(PwDatabase database, PwEntry entry, Func<PwDatabase> activeDatabase, bool bulk = false)
+            {
+                this.database = database;
+                this.activeDatabase = activeDatabase;
+                this.bulk = bulk;
+                root = database.RootGroup;
+                Entry = entry;
+                parent = entry.ParentGroup;
+                builtIn = entry.IconId;
+                customIcon = entry.CustomIconUuid;
+                url = entry.Strings.Get(PwDefs.UrlField);
+                androidApp = entry.Strings.Get("AndroidApp");
+                androidApp1 = entry.Strings.Get("AndroidApp1");
+            }
+
+            internal bool IsCurrent()
+            {
+                return ownerThread == Thread.CurrentThread.ManagedThreadId &&
+                    ReferenceEquals(database, activeDatabase()) && database.IsOpen &&
+                    ReferenceEquals(root, database.RootGroup) && ReferenceEquals(Entry.ParentGroup, parent) &&
+                    ReferenceEquals(root.FindEntry(Entry.Uuid, true), Entry) &&
+                    (!bulk || Entry.GetSearchingEnabled()) &&
+                    builtIn == Entry.IconId && Equals(customIcon, Entry.CustomIconUuid) &&
+                    ReferenceEquals(url, Entry.Strings.Get(PwDefs.UrlField)) &&
+                    ReferenceEquals(androidApp, Entry.Strings.Get("AndroidApp")) &&
+                    ReferenceEquals(androidApp1, Entry.Strings.Get("AndroidApp1"));
+            }
+
+            internal AssignmentExecutionResult Commit(byte[] png, CancellationToken cancellationToken)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!IsCurrent()) throw new TargetChangedException();
+                cancellationToken.ThrowIfCancellationRequested();
+                customIcon = KeePassIconAssigner.AssignNormalizedPngToEntry(database, Entry, png);
+                return new AssignmentExecutionResult { NormalizedPng = png, AssignedUuid = customIcon };
+            }
+        }
+
+        private PwDatabase ActiveDatabase() => isShuttingDown ? null : host?.Database;
+
+        internal static async System.Threading.Tasks.Task<AssignmentExecutionResult> ExecuteNormalizeAndAssignAsync(
+            AssignmentTarget target,
             byte[] sourceBytes,
             string typeAttribute,
             string iconUrl,
             CancellationToken cancellationToken)
         {
-            // Intentionally run normalization and icon assignment off the UI thread.
-            // This avoids a historical KeePass UI hang observed during icon assignment.
-            // Keep this workaround unless the underlying cause is verified to be fixed.
-            return await System.Threading.Tasks.Task.Run(() =>
+            // Decoding, including SVG's STA work, stays off the UI thread. Resume on
+            // the captured UI context for the short, validated KeePass mutation.
+            byte[] png;
+            try
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                png = await System.Threading.Tasks.Task.Run(() =>
+                    IconNormalizer.NormalizeToPng(sourceBytes, typeAttribute, iconUrl, cancellationToken),
+                    cancellationToken).ConfigureAwait(true);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) { throw new InvalidOperationException("Normalize failed: " + ex.Message, ex); }
 
-                byte[] normalizedPng;
-                try
-                {
-                    normalizedPng = IconNormalizer.NormalizeToPng(sourceBytes, typeAttribute, iconUrl, cancellationToken);
-                }
-                catch (OperationCanceledException) { throw; }
-                catch (Exception ex)
-                {
-                    throw new InvalidOperationException("Normalize failed: " + ex.Message, ex);
-                }
-
-                cancellationToken.ThrowIfCancellationRequested();
-
-                PwUuid assignedUuid;
-                try
-                {
-                    assignedUuid = KeePassIconAssigner.AssignNormalizedPngToEntry(database, selectedEntry, normalizedPng);
-                }
-                catch (Exception ex)
-                {
-                    throw new InvalidOperationException("Assign failed: " + ex.Message, ex);
-                }
-
-                return new AssignmentExecutionResult
-                {
-                    NormalizedPng = normalizedPng,
-                    AssignedUuid = assignedUuid
-                };
-            }, cancellationToken).ConfigureAwait(false);
+            return target.Commit(png, cancellationToken);
         }
 
         private async System.Threading.Tasks.Task<AssignmentAttemptResult> ProcessAndroidAppIconExtractionAsync(
@@ -1534,7 +1584,7 @@ namespace FaviconExtractor
             string packageName,
             CancellationToken cancellationToken,
             Action<string> onStatus,
-            PwDatabase expectedDatabase,
+            AssignmentTarget target,
             bool suppressEntrySelectionRefresh)
         {
             ReportStatus(onStatus, "Android app identifier detected: " + packageName);
@@ -1552,18 +1602,9 @@ namespace FaviconExtractor
                     : "Android app icon could not be retrieved.");
             }
 
-            PwDatabase database = expectedDatabase ?? (host != null ? host.Database : null);
-            if (database == null || !database.IsOpen)
-            {
-                return AssignmentAttemptResult.Fail("No open KeePass database.");
-            }
-
             ReportStatus(onStatus, "Assigning normalized Android app icon...");
-            AssignmentExecutionResult assignedResult = await ExecuteAssignNormalizedPngAsync(
-                database,
-                targetEntry,
-                lookup.IconBytes,
-                cancellationToken).ConfigureAwait(true);
+            if (!target.IsCurrent()) return AssignmentAttemptResult.Fail(AssignmentTarget.Changed);
+            var assignedResult = target.Commit(lookup.IconBytes, cancellationToken);
 
             if (!suppressEntrySelectionRefresh)
             {
@@ -1574,36 +1615,12 @@ namespace FaviconExtractor
             return AssignmentAttemptResult.SuccessResult(assignedResult.NormalizedPng);
         }
 
-        private static async System.Threading.Tasks.Task<AssignmentExecutionResult> ExecuteAssignNormalizedPngAsync(
-            PwDatabase database,
-            PwEntry selectedEntry,
-            byte[] normalizedPng,
-            CancellationToken cancellationToken)
-        {
-            return await System.Threading.Tasks.Task.Run(() =>
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (normalizedPng == null || normalizedPng.Length == 0)
-                {
-                    throw new InvalidOperationException("Normalized Android app icon is empty.");
-                }
-
-                PwUuid assignedUuid = KeePassIconAssigner.AssignNormalizedPngToEntry(database, selectedEntry, normalizedPng);
-                cancellationToken.ThrowIfCancellationRequested();
-                return new AssignmentExecutionResult
-                {
-                    NormalizedPng = normalizedPng,
-                    AssignedUuid = assignedUuid
-                };
-            }, cancellationToken).ConfigureAwait(false);
-        }
-
         private static bool ShouldAttemptExternalRescue(bool attemptedHtmlCandidate, Uri pageUri)
         {
             return attemptedHtmlCandidate && pageUri != null;
         }
 
-        private sealed class AssignmentExecutionResult
+        internal sealed class AssignmentExecutionResult
         {
             public byte[] NormalizedPng { get; set; }
             public PwUuid AssignedUuid { get; set; }
@@ -1862,7 +1879,44 @@ namespace FaviconExtractor
             }
         }
 
-        private sealed class PromptDialog : Form
+        // Register once per window, after all child controls exist. Fluent Theme
+        // uses KeePass's WindowAdded event to style and track open dialogs.
+        private abstract class ExtractorWindow : Form, KeePass.UI.IGwmWindow
+        {
+            private bool registered;
+            public bool CanCloseWithoutDataLoss => true;
+
+            protected override void OnLoad(EventArgs e)
+            {
+                if (!registered)
+                {
+                    registered = true;
+                    KeePass.UI.GlobalWindowManager.AddWindow(this, this);
+                }
+                base.OnLoad(e);
+            }
+
+            private void Unregister()
+            {
+                if (!registered) return;
+                registered = false;
+                KeePass.UI.GlobalWindowManager.RemoveWindow(this);
+            }
+
+            protected override void OnFormClosed(FormClosedEventArgs e)
+            {
+                Unregister();
+                base.OnFormClosed(e);
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing) Unregister();
+                base.Dispose(disposing);
+            }
+        }
+
+        private sealed class PromptDialog : ExtractorWindow
         {
             private readonly TextBox urlTextBox;
             public string PromptedUrl { get; private set; }
@@ -1870,53 +1924,41 @@ namespace FaviconExtractor
             public PromptDialog()
             {
                 Text = "Extract Favicon";
-                Width = 430;
-                Height = 160;
+                Font = SystemFonts.MessageBoxFont;
+                AutoScaleMode = AutoScaleMode.Font;
+                AutoSize = true;
+                AutoSizeMode = AutoSizeMode.GrowAndShrink;
+                ShowInTaskbar = false;
                 StartPosition = FormStartPosition.CenterParent;
                 FormBorderStyle = FormBorderStyle.FixedDialog;
                 MaximizeBox = false;
                 MinimizeBox = false;
 
+                var layout = new TableLayoutPanel
+                {
+                    AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                    ColumnCount = 1, Dock = DockStyle.Fill, Padding = new Padding(14)
+                };
                 Label promptLabel = new Label
                 {
-                    Text = "The selected entry has no URL. Please provide one to fetch icon:",
+                    Text = "Enter a URL for the icon (e.g. https://example.com).",
                     AutoSize = true,
-                    Location = new System.Drawing.Point(12, 12)
+                    Margin = new Padding(0, 0, 0, 8)
                 };
 
                 urlTextBox = new TextBox
                 {
-                    Text = "https://example.com",
-                    ForeColor = System.Drawing.SystemColors.GrayText,
-                    Location = new System.Drawing.Point(12, 36),
-                    Width = 360,
-                    Height = 20
-                };
-
-                urlTextBox.GotFocus += (s, e) =>
-                {
-                    if (urlTextBox.Text == "https://example.com" && urlTextBox.ForeColor == System.Drawing.SystemColors.GrayText)
-                    {
-                        urlTextBox.Text = string.Empty;
-                        urlTextBox.ForeColor = System.Drawing.SystemColors.WindowText;
-                    }
-                };
-
-                urlTextBox.LostFocus += (s, e) =>
-                {
-                    if (string.IsNullOrWhiteSpace(urlTextBox.Text))
-                    {
-                        urlTextBox.Text = "https://example.com";
-                        urlTextBox.ForeColor = System.Drawing.SystemColors.GrayText;
-                    }
+                    AccessibleName = "Icon URL",
+                    MinimumSize = new Size(380, 0),
+                    Margin = Padding.Empty,
+                    Dock = DockStyle.Fill
                 };
 
                 Button okButton = new Button
                 {
                     Text = "OK",
                     DialogResult = DialogResult.OK,
-                    Location = new System.Drawing.Point(216, 72),
-                    Width = 75
+                    AutoSize = true, MinimumSize = new Size(84, 28)
                 };
                 okButton.Click += (s, e) => OnOkClick();
 
@@ -1924,14 +1966,22 @@ namespace FaviconExtractor
                 {
                     Text = "Cancel",
                     DialogResult = DialogResult.Cancel,
-                    Location = new System.Drawing.Point(297, 72),
-                    Width = 75
+                    AutoSize = true, MinimumSize = new Size(84, 28),
+                    Margin = new Padding(3, 3, 0, 3)
                 };
 
-                Controls.Add(promptLabel);
-                Controls.Add(urlTextBox);
-                Controls.Add(okButton);
-                Controls.Add(cancelButton);
+                var buttons = new FlowLayoutPanel
+                {
+                    AutoSize = true, WrapContents = false, Anchor = AnchorStyles.Right,
+                    Margin = new Padding(0, 12, 0, 0)
+                };
+                buttons.Controls.Add(okButton);
+                buttons.Controls.Add(cancelButton);
+                layout.Controls.Add(promptLabel);
+                layout.Controls.Add(urlTextBox);
+                layout.Controls.Add(buttons);
+                Controls.Add(layout);
+                ActiveControl = urlTextBox;
 
                 AcceptButton = okButton;
                 CancelButton = cancelButton;
@@ -1939,18 +1989,13 @@ namespace FaviconExtractor
 
             private void OnOkClick()
             {
-                string input = urlTextBox.Text;
-                if (input == "https://example.com" && urlTextBox.ForeColor == System.Drawing.SystemColors.GrayText)
-                {
-                    input = string.Empty;
-                }
-                PromptedUrl = input;
+                PromptedUrl = urlTextBox.Text.Trim();
                 DialogResult = DialogResult.OK;
                 Close();
             }
         }
 
-        private sealed class BulkDownloadConfirmationDialog : Form
+        private sealed class BulkDownloadConfirmationDialog : ExtractorWindow
         {
             private readonly IReadOnlyList<PwEntry> keyEntries;
             private readonly IReadOnlyList<PwEntry> anyBuiltInEntries;
@@ -2003,7 +2048,6 @@ namespace FaviconExtractor
                 {
                     Text = "May replace intentionally selected built-in icons.",
                     AutoSize = true,
-                    ForeColor = SystemColors.GrayText,
                     Margin = new Padding(18, 0, 0, 6)
                 };
 
@@ -2024,7 +2068,6 @@ namespace FaviconExtractor
                 {
                     Dock = DockStyle.Top,
                     Height = 28,
-                    ForeColor = SystemColors.GrayText,
                     Padding = new Padding(0, 6, 0, 6),
                     TextAlign = ContentAlignment.MiddleLeft
                 };
@@ -2081,7 +2124,7 @@ namespace FaviconExtractor
                 {
                     Dock = DockStyle.Bottom,
                     Height = 1,
-                    BackColor = Color.LightGray
+                    BackColor = SystemColors.ControlDark
                 };
 
                 contentPanel.Controls.Add(entriesTextBox);
@@ -2172,7 +2215,7 @@ namespace FaviconExtractor
             }
         }
 
-        private sealed class ExtractionStatusForm : Form
+        private sealed class ExtractionStatusForm : ExtractorWindow
         {
             private const int MaxOutputCharacters = 5000;
 
@@ -2645,8 +2688,13 @@ namespace FaviconExtractor
                         OnCancelClick(this, EventArgs.Empty);
                     }
 
-                    e.Cancel = true;
-                    return;
+                    // KeePass sets Cancel before closing registered windows on lock.
+                    // Ordinary user closes still wait for the running task to finish.
+                    if (DialogResult != DialogResult.Cancel)
+                    {
+                        e.Cancel = true;
+                        return;
+                    }
                 }
 
                 base.OnFormClosing(e);
@@ -2710,7 +2758,7 @@ namespace FaviconExtractor
                         graphics.Clip = previousClip;
                     }
 
-                    using (Pen borderPen = new Pen(Color.Gray, 1f))
+                    using (Pen borderPen = new Pen(Color.FromArgb(110, ForeColor), 1f))
                     {
                         graphics.DrawPath(borderPen, path);
                     }
@@ -2736,7 +2784,7 @@ namespace FaviconExtractor
             }
         }
 
-        private sealed class DiagnosticsProgressForm : Form
+        private sealed class DiagnosticsProgressForm : ExtractorWindow
         {
             private readonly TextBox outputTextBox;
             private readonly Button closeButton;

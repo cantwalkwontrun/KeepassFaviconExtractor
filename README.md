@@ -6,7 +6,9 @@ lang: en-GB
 
 ## Maintenance fork
 
-Version **1.1.5.2** includes the HTML-response, SVG resource and cancellation fixes described in [REVIEW.md](REVIEW.md). It also uses this fork's update feed. The first public fork release packages the plugin and its required dependencies for Windows with .NET Framework 4.8; verification used the official KeePass 2.61 reference and both x64 and x86 test hosts.
+Version **1.2.0** follows the active KeePass theme, including Fluent Theme. The URL prompt keeps its example separate from your input. Downloads and decoding run in the background. KeePass applies icons on its UI thread after checking that the original database, entry and icon source are still current. Closing diagnostics cancels its requests.
+
+This fork builds on its own v1.1.5.2 release, retains its [normalisation fixes](REVIEW.md) and uses its own update feed. It does not include the newer icon chooser work on the original project's development branch. The ZIP includes dependencies for Windows with .NET Framework 4.8.
 
 Download the ZIP and `SHA256SUMS.txt` from [this fork's releases](https://github.com/cantwalkwontrun/KeepassFaviconExtractor/releases). Verify the ZIP checksum, close KeePass and retain one working plugin copy locally before replacing it. The package contains a `FaviconExtractor` folder for KeePass's `Plugins` directory. Keep only one copy of this plugin active; no PLGX is supplied.
 

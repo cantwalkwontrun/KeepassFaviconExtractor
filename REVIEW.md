@@ -4,7 +4,15 @@ lang: en-GB
 
 # Normalisation maintenance review
 
-This maintenance fork identifies itself as **1.1.5.2**, based on upstream 1.1.5.0 and the upstream source at `26133d3`. The public release adds fork-specific update metadata to the reviewed normalisation changes.
+## v1.2.0
+
+Three reviewers examined privacy, lifecycle and theme compatibility across the maintenance forks. A download could previously finish after an entry or its database had changed. Web and Android assignments now return to the KeePass thread for validation and mutation. The plugin skips stale targets and cancels diagnostics when their window closes. The example URL is a separate label so theme colours cannot change how input is interpreted.
+
+All 67 checks passed on both x64 and x86 test hosts using the KeePass 2.61 reference. Eight new cases cover assignment lifetime and stale data. These tests used synthetic data. Live provider behaviour and the appearance of the Windows title bar remain unverified.
+
+## Previous review
+
+The previous maintenance release was **1.1.5.2**, based on upstream 1.1.5.0 and the upstream source at `26133d3`. The public release adds fork-specific update metadata to the reviewed normalisation changes.
 
 ## Findings and required fixes
 
