@@ -70,6 +70,23 @@ namespace FaviconExtractor
         }
 
         [TestMethod]
+        public void EntryTouchCanSaveWithoutLosingOrRestoringTheDirtyFlag()
+        {
+            bool? dirtyAtTouch = null;
+            EventHandler<ObjectTouchedEventArgs> handler = (sender, args) =>
+            {
+                if (!ReferenceEquals(args.Object, entry)) return;
+                dirtyAtTouch = database.Modified;
+                database.Modified = false; // Simulate a successful save during the callback.
+            };
+            PwEntry.EntryTouched += handler;
+            try { target.Commit(png, CancellationToken.None); }
+            finally { PwEntry.EntryTouched -= handler; }
+            Assert.AreEqual(true, dirtyAtTouch);
+            Assert.IsFalse(database.Modified);
+        }
+
+        [TestMethod]
         public void CancellationBeforeCommitLeavesNoOrphanIcons()
         {
             Assert.ThrowsException<OperationCanceledException>(() => target.Commit(png, new CancellationToken(true)));

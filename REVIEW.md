@@ -8,7 +8,7 @@ lang: en-GB
 
 Three reviewers examined privacy, lifecycle and theme compatibility across the maintenance forks. A download could previously finish after an entry or its database had changed. Web and Android assignments now return to the KeePass thread for validation and mutation. The plugin skips stale targets and cancels diagnostics when their window closes. The example URL is a separate label so theme colours cannot change how input is interpreted.
 
-All 67 checks passed on both x64 and x86 test hosts using the KeePass 2.61 reference. Eight new cases cover assignment lifetime and stale data. These tests used synthetic data. Live provider behaviour and the appearance of the Windows title bar remain unverified.
+All 68 checks passed on both x64 and x86 test hosts using the KeePass 2.61 reference. Nine new cases cover assignment lifetime, stale data and the database modification flag when an entry callback saves. The synthetic UI test exercises assignment with a message pump. It cannot rule out a previously reported hang with a particular combination of live plugins. These tests used synthetic data. Live provider behaviour and the appearance of the Windows title bar remain unverified.
 
 ## Previous review
 

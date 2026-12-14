@@ -36,17 +36,16 @@ namespace FaviconExtractor
                 || entry.CustomIconUuid.IsZero
                 || !entry.CustomIconUuid.Equals(targetUuid);
 
-            if (entryChanged)
-            {
-                entry.CustomIconUuid = targetUuid;
-                entry.Touch(true);
-            }
+            if (entryChanged) entry.CustomIconUuid = targetUuid;
 
             if (iconCreated || entryChanged)
             {
                 database.Modified = true;
             }
 
+            // A subscriber may save or lock the database during Touch. Publish
+            // the complete change first and leave any later save flag alone.
+            if (entryChanged) entry.Touch(true);
             return targetUuid;
         }
 
